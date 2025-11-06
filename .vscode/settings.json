@@ -1,0 +1,6 @@
+{
+    "files.associations": {
+        "modbus_input.h": "c",
+        "modbus_config.h": "c"
+    }
+}
