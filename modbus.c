@@ -4,61 +4,76 @@
  * @brief 只需要注意前5个函数就可以了 其余函数不必在意 当前版本不支持15 16 操作码
  * @version 0.1
  * @date 2025-11-06
- * 
+ *
  * @copyright Copyright (c) 2025
- * 
+ *
  */
 
 #include "modbus.h"
 
-#define MODBUS_SLAVE_ID 0x01
-#define MODBUS_SEND_BUF_SIZE 256
+#define MODBUS_TCP_EXCEPTION_LENGTH 9
+#define MODBUS_TCP_EXCEPTION_ILLEGAL_FUNCTION 0x01
+#define MODBUS_TCP_EXCEPTION_OUT_OF_RANGE 0x02
+#define MODBUS_TCP_EXCEPTION_DATA_VALUE_ERROR 0x03
 
-static rt_uint16_t msg_order;
-static rt_uint16_t msg_protocol;
-static rt_uint16_t msg_length;
-static rt_uint8_t slave_id;
-static rt_uint8_t function_code;
-static rt_uint16_t start_address;
-static rt_uint16_t reg_count;
+#define MODBUS_TCP_MBAP_LENGTH 7
+#define MODBUS_TCP_PROTOCOL_ID 0x0000
+#define MODBUS_TCP_MESSAGE_MINIM_LENGTH 12
 
-static rt_uint8_t modbus_send_buf[MODBUS_SEND_BUF_SIZE];
+#define MODBUS_TCP_TRANSFER_ID_HIGH_INDEX 0
+#define MODBUS_TCP_TRANSFER_ID_LOW_INDEX 1
+#define MODBUS_TCP_PROTOCOL_ID_HIGH_INDEX 2
+#define MODBUS_TCP_PROTOCOL_ID_LOW_INDEX 3
+#define MODBUS_TCP_LENGTH_HIGH_INDEX 4
+#define MODBUS_TCP_LENGTH_LOW_INDEX 5
+#define MODBUS_TCP_UNIT_ID_INDEX 6
+#define MODBUS_TCP_FUNCTION_CODE_INDEX 7
+#define MODBUS_TCP_REG_START_ADDR_HIGH_INDEX 8
+#define MODBUS_TCP_REG_START_ADDR_LOW_INDEX 9
 
-static rt_uint16_t modbus_bit_reg_read_cmd_message_build(modbus_reg_t type, rt_uint8_t *buf, rt_uint16_t start_address, rt_uint16_t reg_count);
-static rt_uint16_t modbus_halfword_reg_read_cmd_message_build(modbus_reg_t type, rt_uint8_t *buf, rt_uint16_t start_address, rt_uint16_t reg_count);
-static rt_uint8_t modbus_function_0x05_handle(rt_uint8_t *data, rt_uint32_t length);
-static rt_uint8_t modbus_function_0x06_handle(rt_uint8_t *data, rt_uint32_t length);
+#define MODBUS_TCP_READ_REG_COUNT_HIGH_INDEX 10
+#define MODBUS_TCP_READ_REG_COUNT_LOW_INDEX 11
 
-/**
- *   @brief  Send Modbus message
- *   @details 这里封装了一层函数，本质上modbus并不关心具体的发送方式
- *          只需要将数据发送出去即可。
- */
-__WEAK void modbus_message_send(rt_uint8_t *data, rt_uint32_t length)
-{
+static rt_err_t modbus_message_valid(modbus_tcp_message_t *modbus_msg, modbus_tcp_message_info_t *msg_info);
+static rt_err_t modbus_message_length_valid(rt_uint8_t *data, rt_uint16_t length);
+static rt_err_t modbus_check_request_reg_address_valid(modbus_tcp_message_info_t *msg_info);
 
-}
+static rt_err_t modbus_bit_reg_read_cmd_message_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *buf);
+static rt_err_t modbus_halfword_reg_read_cmd_message_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *buf);
+
+static rt_uint8_t modbus_reg_to_byte_count(modbus_tcp_message_info_t *msg_info);
+
+static modbus_tcp_message_t *modbus_tcp_reply_message_build(modbus_tcp_message_info_t *msg_info);
+
+static modbus_tcp_message_t *modbus_reply_read_message_build(modbus_tcp_message_info_t *msg_info);
+static modbus_tcp_message_t *modbus_reply_write_message_build(modbus_tcp_message_info_t *msg_info);
+static modbus_tcp_message_t *modbus_exception_build(modbus_tcp_message_info_t *msg_info);
+
+static rt_err_t modbus_mbap_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *msg);
+static rt_err_t modbus_pdu_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *pdu);
+
+static rt_err_t modbus_function_to_reg_type(modbus_tcp_message_info_t *msg_info);
 
 /**
  * @brief 该功能只负责读取线圈或离散输入的状态
- * @details 根据传入的类型和起始地址读取相应的寄存器值，并将结果存储在data数组中。
  * @param type 寄存器类型（MODBUS_COIL_REG 或 MODBUS_DISCRETE_REG）
  * @param data 存储读取结果的数组
  * @param start_address 起始地址
  * @param reg_count 读取的寄存器数量
- * @note 该函数假设寄存器的数量不会超过预定义的最大值。
- *       如果超过了最大值，将不会进行读取操作，并打印错误信息。
- * @attention 该功能不作为Modbus协议组装的函数，只作为应用程序读取数据
+ * @return rt_err_t 返回RT_EOK表示读取成功，返回RT_ERROR表示读取失败
  */
-void modbus_bit_reg_read(modbus_reg_t type, rt_uint8_t *data, rt_uint16_t start_address, rt_uint16_t reg_count)
+rt_err_t modbus_bit_reg_read(modbus_reg_t type,
+                             rt_uint8_t *data,
+                             rt_uint16_t start_address,
+                             rt_uint16_t reg_count)
 {
 
-    if ((type == MODBUS_COIL_REG))
+    if (type == MODBUS_COIL_REG)
     {
         if (start_address + reg_count > MODBUS_COIL_REG_NUM)
         {
             rt_kprintf("Error: Write exceeds coil register bounds. start_address=%u, reg_count=%u, max=%u\n", start_address, reg_count, MODBUS_COIL_REG_NUM);
-            return;
+            return RT_ERROR;
         }
 
         for (uint16_t i = 0; i < reg_count; i++)
@@ -66,12 +81,12 @@ void modbus_bit_reg_read(modbus_reg_t type, rt_uint8_t *data, rt_uint16_t start_
             data[i] = modbus_coil_read(start_address + i);
         }
     }
-    else if ((type == MODBUS_DISCRETE_REG))
+    else if (type == MODBUS_DISCRETE_REG)
     {
         if ((start_address + reg_count) > MODBUS_DISCRETE_REG_NUM)
         {
             rt_kprintf("Error: Write exceeds discrete register bounds. start_address=%u, reg_count=%u, max=%u\n", start_address, reg_count, MODBUS_DISCRETE_REG_NUM);
-            return;
+            return RT_ERROR;
         }
 
         for (uint16_t i = 0; i < reg_count; i++)
@@ -82,55 +97,83 @@ void modbus_bit_reg_read(modbus_reg_t type, rt_uint8_t *data, rt_uint16_t start_
     else
     {
         rt_kprintf("Invalid register type or address range for read operation.\n");
+        return RT_ERROR;
     }
+    return RT_EOK;
 }
 
-void modbus_bit_reg_write(modbus_reg_t type, uint16_t start_address, uint16_t reg_count, uint8_t *data)
+/**
+ * @brief 该功能只负责写入线圈或离散输入的状态
+ *
+ * @param type 寄存器类型（MODBUS_COIL_REG 或 MODBUS_DISCRETE_REG）
+ * @param start_address 寄存器起始地址
+ * @param reg_count 寄存器数量
+ * @param data 数据指针
+ * @return rt_err_t 返回RT_EOK表示读取成功，返回RT_ERROR表示读取失败
+ */
+rt_err_t modbus_bit_reg_write(modbus_reg_t type,
+                              rt_uint16_t start_address,
+                              rt_uint16_t reg_count,
+                              rt_uint8_t *data)
 {
     if (data == NULL)
     {
-        rt_kprintf("Error: Data pointer is NULL.\n");
-        return;
+        rt_kprintf("error: Data pointer is NULL.\n");
+        return RT_ERROR;
     }
 
-    if (type == MODBUS_COIL_REG)
+    if (MODBUS_COIL_REG == type)
     {
         if (start_address + reg_count > MODBUS_COIL_REG_NUM)
         {
-            rt_kprintf("Error: Write exceeds coil register bounds.\n");
-            return;
+            rt_kprintf("error: Write exceeds coil register bounds.\n");
+            return RT_ERROR;
         }
-        modbus_coil_write(start_address, reg_count, data);
+        modbus_coil_multiple_write(start_address, reg_count, data);
     }
-    else if (type == MODBUS_DISCRETE_REG)
+    else if (MODBUS_DISCRETE_REG == type)
     {
         if (start_address + reg_count > MODBUS_DISCRETE_REG_NUM)
         {
-            rt_kprintf("Error: Write exceeds discrete register bounds.\n");
-            return;
+            rt_kprintf("error: Write exceeds discrete register bounds.\n");
+            return RT_ERROR;
         }
-        modbus_discrete_write(start_address, reg_count, data);
+        modbus_discrete_multiple_write(start_address, reg_count, data);
     }
     else
     {
-        rt_kprintf("Invalid register type for write operation.\n");
+        rt_kprintf("error: Invalid register type for write operation.\n");
+        return RT_ERROR;
     }
+    return RT_EOK;
 }
 
-void modbus_halfword_reg_read(modbus_reg_t type, rt_uint16_t start_address, rt_uint16_t reg_count, rt_uint16_t *data)
+/**
+ * @brief 用于保持寄存器和输入寄存器的多寄存器读取操作
+ *
+ * @param type 寄存器类型（MODBUS_HOLDING_REG 或 MODBUS_INPUT_REG）
+ * @param start_address 寄存器起始地址
+ * @param reg_count 寄存器数量
+ * @param data 数据指针
+ * @return rt_err_t 返回RT_EOK表示读取成功，返回RT_ERROR表示读取失败
+ */
+rt_err_t modbus_halfword_reg_read(modbus_reg_t type,
+                                  rt_uint16_t start_address,
+                                  rt_uint16_t reg_count,
+                                  rt_uint16_t *data)
 {
     if (data == NULL)
     {
-        rt_kprintf("Error: Data pointer is NULL.\n");
-        return;
+        rt_kprintf("error: Data pointer is NULL.\n");
+        return RT_ERROR;
     }
 
-    if ((type == MODBUS_HOLDING_REG))
+    if (MODBUS_HOLDING_REG == type)
     {
         if ((start_address + reg_count) > MODBUS_HOLDING_REG_NUM)
         {
-            rt_kprintf("Error: Write exceeds holding register bounds.\n");
-            return;
+            rt_kprintf("error: Write exceeds holding register bounds.\n");
+            return RT_ERROR;
         }
 
         for (uint16_t i = 0; i < reg_count; i++)
@@ -138,12 +181,12 @@ void modbus_halfword_reg_read(modbus_reg_t type, rt_uint16_t start_address, rt_u
             data[i] = modbus_holding_read(start_address + i);
         }
     }
-    else if ((type == MODBUS_INPUT_REG))
+    else if (MODBUS_INPUT_REG == type)
     {
         if ((start_address + reg_count) > MODBUS_INPUT_REG_NUM)
         {
-            rt_kprintf("Error: Write exceeds input register bounds.\n");
-            return;
+            rt_kprintf("error: Write exceeds input register bounds.\n");
+            return RT_ERROR;
         }
 
         for (uint16_t i = 0; i < reg_count; i++)
@@ -153,121 +196,410 @@ void modbus_halfword_reg_read(modbus_reg_t type, rt_uint16_t start_address, rt_u
     }
     else
     {
-        rt_kprintf("Invalid register type \n");
+        rt_kprintf("error: Invalid register type \n");
+        return RT_ERROR;
     }
+    return RT_EOK;
 }
-
-void modbus_halfword_reg_write(modbus_reg_t type, rt_uint16_t start_address, rt_uint16_t reg_count, rt_uint16_t *data)
+/**
+ * @brief 用于保持寄存器和输入寄存器的多寄存器写入操作
+ *
+ * @param type 寄存器类型（MODBUS_HOLDING_REG 或 MODBUS_INPUT_REG）
+ * @param start_address 寄存器起始地址
+ * @param reg_count 寄存器数量
+ * @param data 数据指针
+ * @return rt_err_t 返回RT_EOK表示写入成功，返回RT_ERROR表示写入失败
+ */
+rt_err_t modbus_halfword_reg_write(modbus_reg_t type,
+                                   rt_uint16_t start_address,
+                                   rt_uint16_t reg_count,
+                                   rt_uint16_t *data)
 {
     if (data == NULL)
     {
-        rt_kprintf("Error: Data pointer is NULL.\n");
-        return;
+        rt_kprintf("error: Data pointer is NULL.\n");
+        return RT_ERROR;
     }
 
-    if (type == MODBUS_HOLDING_REG)
+    if (MODBUS_HOLDING_REG == type)
     {
         if (start_address + reg_count > MODBUS_HOLDING_REG_NUM)
         {
-            rt_kprintf("Error: Write exceeds holding register bounds.\n");
-            return;
+            rt_kprintf("error: Write exceeds holding register bounds.\n");
+            return RT_ERROR;
         }
-        modbus_holding_write(start_address, reg_count, data);
+        modbus_holding_multiple_write(start_address, reg_count, data);
     }
-    else if (type == MODBUS_INPUT_REG)
+    else if (MODBUS_INPUT_REG == type)
     {
         if (start_address + reg_count > MODBUS_INPUT_REG_NUM)
         {
-            rt_kprintf("Error: Write exceeds input register bounds.\n");
-            return;
+            rt_kprintf("error: Write exceeds input register bounds.\n");
+            return RT_ERROR;
         }
-        modbus_input_write(start_address, reg_count, data);
+        modbus_input_multiple_write(start_address, reg_count, data);
     }
     else
     {
-        rt_kprintf("Invalid register type for write operation.\n");
+        rt_kprintf("error: Invalid register type for write operation.\n");
+        return RT_ERROR;
+    }
+    return RT_EOK;
+}
+
+/**
+ * @brief modbustcp消息解析函数
+ * @param data 指向接收到的Modbus TCP消息的指针
+ * @param length 消息的长度
+ * @return modbus_tcp_message_t* 返回组装好的应答消息指针，解析失败返回RT_NULL
+ * @warning 调用者在使用完返回的指针后需调用modbus_tcp_message_free释放内存
+ * @see modbus_tcp_message_free
+ */
+modbus_tcp_message_t *modbus_tcp_message_interpretation(uint8_t *data, uint16_t length)
+{
+    if (data == RT_NULL)
+    {
+        return RT_NULL;
+    }
+    modbus_tcp_message_t modbus_msg;
+    modbus_msg.msg_data = data;
+    modbus_msg.msg_length = length;
+    modbus_tcp_message_info_t msg_info;
+    if (modbus_message_valid(&modbus_msg, &msg_info) != RT_EOK)
+    {
+        return RT_NULL;
+    }
+
+    return modbus_tcp_reply_message_build(&msg_info);
+}
+
+/**
+ * @brief 释放modbus_tcp_message_t消息内存
+ * @param msg 消息结构体指针
+ */
+void modbus_tcp_message_free(modbus_tcp_message_t *msg)
+{
+    if (msg != RT_NULL)
+    {
+        rt_free(msg->msg_data);
+        rt_free(msg);
+    }
+    else
+    {
+        rt_kprintf("warning: modbus_tcp_message_free: msg is RT_NULL\n");
     }
 }
-/**
- * @brief modbus解析并组装消息
- * @details 将接收到的Modbus TCP消息进行解析，并根据功能码调用相应的处理函数。
- *         该函数会检查消息的协议标识、长度和从站ID是否正确。
- *        然后根据功能码调用相应的处理函数，并组装响应消息。
- *       最后返回组装好的响应消息的长度。
- * @param data 接收到的Modbus TCP消息
- * @param length 消息的长度
- * @return 返回组装好的响应消息的长度，如果解析失败则返回0
- * @note 该函数假设消息的格式符合Modbus TCP协议规范。
- */
-rt_uint16_t modbus_tcp_message_interpretation(rt_uint8_t *data, rt_uint32_t length)
+
+static rt_err_t modbus_message_valid(modbus_tcp_message_t *modbus_msg, modbus_tcp_message_info_t *msg_info)
 {
-    if (length < 12 || data == RT_NULL)
+    // 只有致命错误才会返回RT_ERROR 其他错误均返回RT_EOK，错误信息通过msg_info中的exception字段传递
+    if (msg_info == RT_NULL)
     {
-        rt_kprintf("Modbus TCP message too short, length = %d or data is NULL \n", length);
-        return 0;
+        return RT_EINVAL;
     }
-    msg_order = data[0] << 8 | data[1];
-    msg_protocol = data[2] << 8 | data[3];
-    msg_length = data[4] << 8 | data[5];
-    slave_id = data[6];
-    function_code = data[7];
-    start_address = (data[8] << 8) | data[9];
-    reg_count = (data[10] << 8) | data[11];
-    msg_length = data[4] << 8 | data[5];
-    slave_id = data[6];
-    function_code = data[7];
-    start_address = (data[8] << 8) | data[9];
-    reg_count = (data[10] << 8) | data[11];
-
-    // The value '6' here refers to the Modbus TCP protocol header length (Transaction ID, Protocol ID, Length, Unit ID)
-    if (msg_length != length - 6)
+    rt_uint8_t *data = modbus_msg->msg_data;
+    if (modbus_message_length_valid(data, modbus_msg->msg_length) != RT_EOK)
     {
-        rt_kprintf("Modbus TCP Length Error!\n");
-        return 0;
+        msg_info->exception = MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE;
+        return RT_EOK;
     }
 
-    if (slave_id != MODBUS_SLAVE_ID)
+    msg_info->transaction_id = (data[MODBUS_TCP_TRANSFER_ID_HIGH_INDEX] << 8) | data[MODBUS_TCP_TRANSFER_ID_LOW_INDEX];
+    msg_info->protocol_id = (data[MODBUS_TCP_PROTOCOL_ID_HIGH_INDEX] << 8) | data[MODBUS_TCP_PROTOCOL_ID_LOW_INDEX];
+    msg_info->msg_length = (data[MODBUS_TCP_LENGTH_HIGH_INDEX] << 8) | data[MODBUS_TCP_LENGTH_LOW_INDEX];
+    msg_info->unit_id = data[MODBUS_TCP_UNIT_ID_INDEX];
+    msg_info->function_code = data[MODBUS_TCP_FUNCTION_CODE_INDEX];
+    msg_info->start_address = (data[MODBUS_TCP_REG_START_ADDR_HIGH_INDEX] << 8) | data[MODBUS_TCP_REG_START_ADDR_LOW_INDEX];
+
+    if (modbus_function_to_reg_type(msg_info) != RT_EOK)
     {
-        rt_kprintf("Modbus TCP Slave ID Error!\n");
-        return 0;
+        return RT_EOK;
     }
 
-    modbus_send_buf[0] = data[0]; // Transaction ID high byte
-    modbus_send_buf[1] = data[1]; // Transaction ID low byte
-    modbus_send_buf[2] = 0x00;    // Protocol ID high byte
-    modbus_send_buf[3] = 0x00;    // Protocol ID low byte
-    // 4 5 存放长度 后续会更新
-    modbus_send_buf[6] = MODBUS_SLAVE_ID; // Unit ID
-    modbus_send_buf[7] = function_code;   // Function Code (Read Coils)
+    if (msg_info->function_code >= 0x01 && msg_info->function_code <= 0x04)
+    {
+        msg_info->reg_count = (data[MODBUS_TCP_READ_REG_COUNT_HIGH_INDEX] << 8) | data[MODBUS_TCP_READ_REG_COUNT_LOW_INDEX];
+        msg_info->operation = MODBUS_OPERATION_READ;
+    }
+    else if (msg_info->function_code == 0x05 || msg_info->function_code == 0x06)
+    {
+        msg_info->reg_count = 1;
+        msg_info->operation = MODBUS_OPERATION_WRITE;
+        msg_info->data = (rt_uint16_t)((data[10] << 8) | data[11]);
+    }
 
-    rt_uint16_t len = 0;
-    switch (function_code)
+    if (modbus_check_request_reg_address_valid(msg_info) != RT_EOK)
+    {
+        return RT_EOK;
+    }
+
+    return RT_EOK;
+}
+
+/**
+ * @brief 校验Modbus消息长度是否有效
+ *
+ * @param data 指向Modbus消息的指针
+ * @param length 消息的长度
+ * @return rt_err_t 返回RT_EOK表示长度有效，返回RT_ERROR表示长度无效
+ */
+static rt_err_t modbus_message_length_valid(rt_uint8_t *data,
+                                            rt_uint16_t length)
+{
+    if (data == RT_NULL || length < MODBUS_TCP_MESSAGE_MINIM_LENGTH)
+    {
+        return RT_ERROR;
+    }
+
+    rt_uint16_t pkg_length = (data[4] << 8) | data[5];
+    if (pkg_length != length - MODBUS_TCP_MBAP_LENGTH + 1)
+    {
+        return RT_ERROR;
+    }
+
+    return RT_EOK;
+}
+
+/**
+ * @brief 校验Modbus请求的寄存器地址和数量是否有效
+ *
+ * @param type 寄存器类型
+ * @param start_address 寄存器起始地址
+ * @param reg_count 寄存器数量
+ * @return rt_err_t 返回RT_EOK表示无措，返回RT_ERROR表示出现错误
+ */
+static rt_err_t modbus_check_request_reg_address_valid(modbus_tcp_message_info_t *msg_info)
+{
+    rt_uint16_t reg_num = msg_info->start_address + msg_info->reg_count;
+    msg_info->exception = MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
+    if (msg_info->reg_type == MODBUS_COIL_REG && reg_num > MODBUS_COIL_REG_NUM)
+    {
+        return RT_ERROR;
+    }
+    else if (msg_info->reg_type == MODBUS_DISCRETE_REG && reg_num > MODBUS_DISCRETE_REG_NUM)
+    {
+        return RT_ERROR;
+    }
+    else if (msg_info->reg_type == MODBUS_HOLDING_REG && reg_num > MODBUS_HOLDING_REG_NUM)
+    {
+        return RT_ERROR;
+    }
+    else if (msg_info->reg_type == MODBUS_INPUT_REG && reg_num > MODBUS_INPUT_REG_NUM)
+    {
+        return RT_ERROR;
+    }
+    msg_info->exception = MODBUS_EXCEPTION_NONE;
+    return RT_EOK;
+}
+
+/**
+ * @brief 计算寄存器类型对应的字节数
+ *
+ * @param type 寄存器类型
+ * @param reg_count 寄存器数量
+ * @return rt_uint8_t 返回对应的字节数
+ */
+static rt_uint8_t modbus_reg_to_byte_count(modbus_tcp_message_info_t *msg_info)
+{
+    rt_uint8_t byte_count = 0;
+
+    if (msg_info->reg_type == MODBUS_COIL_REG || msg_info->reg_type == MODBUS_DISCRETE_REG)
+    {
+        byte_count = (msg_info->reg_count + 7) / 8; // 计算字节数: (数量+7)/8
+    }
+    else if (msg_info->reg_type == MODBUS_HOLDING_REG || msg_info->reg_type == MODBUS_INPUT_REG)
+    {
+        byte_count = msg_info->reg_count * 2; // 计算字节数: 数量*2
+    }
+
+    return byte_count;
+}
+
+/**
+ * @brief 将功能码转换为寄存器类型
+ * @param msg_info 指向modbus_tcp_message_info_t结构体的指针
+ */
+static rt_err_t modbus_function_to_reg_type(modbus_tcp_message_info_t *msg_info)
+{
+    switch (msg_info->function_code)
     {
     case 0x01:
-    case 0x02:
-        len = modbus_bit_reg_read_cmd_message_build(function_code == 0x01 ? MODBUS_COIL_REG : MODBUS_DISCRETE_REG, &modbus_send_buf[9], start_address, reg_count);
-        modbus_send_buf[8] = len;
-        len += 3;                      // 等于消息体的总长 不包含TCP头消息体长度 总长度 = ADDR + FUNC + BYTECNT + DATA
-        modbus_send_buf[4] = len >> 8; // Length high byte
-        modbus_send_buf[5] = len;      // Length low byte
-        return len + 6;                //+6 是加上modbus的头部长度
-    case 0x03:
-    case 0x04:
-        len = modbus_halfword_reg_read_cmd_message_build(function_code == 0x03 ? MODBUS_HOLDING_REG : MODBUS_INPUT_REG, &modbus_send_buf[9], start_address, reg_count);
-        modbus_send_buf[8] = len;
-        len += 3;                      // 等于消息体的总长 不包含TCP头消息体长度 总长度 = ADDR + FUNC + BYTECNT + DATA
-        modbus_send_buf[4] = len >> 8; // Length high byte
-        modbus_send_buf[5] = len;      // Length low byte
-        return len + 6;                //+6 是加上modbus的头部长度
     case 0x05:
-        return modbus_function_0x05_handle(data, length);
-    case 0x06:
-        return modbus_function_0x06_handle(data, length);
-    default:
-        rt_kprintf("Modbus TCP Function Code: Unknown (0x%02X)\n", function_code);
+        msg_info->reg_type = MODBUS_COIL_REG;
         break;
+    case 0x02:
+        msg_info->reg_type = MODBUS_DISCRETE_REG;
+        break;
+    case 0x03:
+    case 0x06:
+        msg_info->reg_type = MODBUS_HOLDING_REG;
+        break;
+    case 0x04:
+        msg_info->reg_type = MODBUS_INPUT_REG;
+        break;
+    default:
+        msg_info->exception = MODBUS_EXCEPTION_ILLEGAL_FUNCTION;
     }
-    return 0;
+    return RT_EOK;
+}
+
+/**
+ * @brief 组装Modbus异常响应消息
+ *
+ * @param msg 指向存储异常响应消息的缓冲区
+ * @param transaction_id 事务ID
+ * @param protocol_id 协议ID
+ * @param unit_id 单元ID
+ * @param func_code 功能码
+ * @param exception_code 异常码
+ * @return rt_uint8_t 返回异常响应消息的长度
+ */
+static modbus_tcp_message_t *modbus_exception_build(modbus_tcp_message_info_t *msg_info)
+{
+    if (msg_info == RT_NULL)
+    {
+        return RT_NULL;
+    }
+    modbus_tcp_message_t *msg = rt_calloc(1, sizeof(modbus_tcp_message_t));
+    msg->msg_data = rt_calloc(1, MODBUS_TCP_EXCEPTION_LENGTH);
+    if (msg->msg_data == RT_NULL)
+    {
+        rt_kprintf("Modbus TCP Memory Allocation Failed!\n");
+        return RT_NULL;
+    }
+    modbus_mbap_build(msg_info, msg->msg_data);
+    modbus_pdu_build(msg_info, msg->msg_data + MODBUS_TCP_MBAP_LENGTH);
+    msg->msg_length = MODBUS_TCP_EXCEPTION_LENGTH;
+    return msg;
+}
+
+static modbus_tcp_message_t *modbus_reply_read_message_build(modbus_tcp_message_info_t *msg_info)
+{
+    if (msg_info == RT_NULL)
+    {
+        return RT_NULL;
+    }
+    rt_uint8_t pdu_length = 1 + 1 + modbus_reg_to_byte_count(msg_info);
+    modbus_tcp_message_t *msg = rt_calloc(1, sizeof(modbus_tcp_message_t));
+    msg->msg_data = rt_calloc(1, MODBUS_TCP_MBAP_LENGTH + pdu_length);
+    if (msg == RT_NULL || msg->msg_data == RT_NULL)
+    {
+        rt_kprintf("Modbus TCP Memory Allocation Failed!\n");
+        rt_free(msg->msg_data);
+        rt_free(msg);
+        return RT_NULL;
+    }
+    modbus_mbap_build(msg_info, msg->msg_data);
+    modbus_pdu_build(msg_info, msg->msg_data + MODBUS_TCP_MBAP_LENGTH);
+    msg->msg_length = MODBUS_TCP_MBAP_LENGTH + pdu_length;
+    return msg;
+}
+
+static modbus_tcp_message_t *modbus_reply_write_message_build(modbus_tcp_message_info_t *msg_info)
+{
+    if (msg_info == RT_NULL)
+    {
+        return RT_NULL;
+    }
+    modbus_tcp_message_t *msg = rt_calloc(1, sizeof(modbus_tcp_message_t));
+    msg->msg_data = rt_calloc(1, MODBUS_TCP_MBAP_LENGTH + 5);
+    if (msg == RT_NULL || msg->msg_data == RT_NULL)
+    {
+        rt_kprintf("Modbus TCP Memory Allocation Failed!\n");
+        rt_free(msg->msg_data);
+        rt_free(msg);
+        return RT_NULL;
+    }
+    modbus_mbap_build(msg_info, msg->msg_data);
+    modbus_pdu_build(msg_info, msg->msg_data + MODBUS_TCP_MBAP_LENGTH);
+    msg->msg_length = MODBUS_TCP_MBAP_LENGTH + 5;
+
+    if (msg_info->reg_type == MODBUS_COIL_REG)
+    {
+        modbus_bit_reg_write(msg_info->reg_type, msg_info->start_address, msg_info->reg_count, msg_info->data == 0xFF00 ? (rt_uint8_t[]){1} : (rt_uint8_t[]){0});
+    }
+    else if (msg_info->reg_type == MODBUS_HOLDING_REG)
+    {
+        modbus_halfword_reg_write(msg_info->reg_type, msg_info->start_address, msg_info->reg_count, &msg_info->data);
+    }
+
+    return msg;
+}
+
+/**
+ * @brief 组装Modbus MBAP头部
+ *
+ * @param msg 指向存储MBAP头部的缓冲区
+ * @param transaction_id 事务ID
+ * @param protocol_id 协议ID
+ * @param length 长度
+ * @param unit_id 单元ID
+ * @return rt_err_t 返回RT_EOK表示组装成功，返回RT_ERROR表示参数无效
+ */
+static rt_err_t modbus_mbap_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *msg)
+{
+    if (msg_info == RT_NULL)
+    {
+        return RT_ERROR;
+    }
+    msg[0] = (msg_info->transaction_id >> 8) & 0xFF; // 事务ID 高位
+    msg[1] = msg_info->transaction_id & 0xFF;        // 事务ID 低位
+    msg[2] = (msg_info->protocol_id >> 8) & 0xFF;    // 协议ID 高位
+    msg[3] = msg_info->protocol_id & 0xFF;           // 协议ID 低位
+    msg[4] = (msg_info->msg_length >> 8) & 0xFF;     // 长度 高位
+    msg[5] = msg_info->msg_length & 0xFF;            // 长度 低位
+    msg[6] = msg_info->unit_id;                      // 单元ID
+    return RT_EOK;
+}
+
+/**
+ * @brief 组装Modbus PDU
+ *
+ * @param pdu 指向存储PDU的缓冲区
+ * @param func_code 功能码
+ * @param start_address 起始地址
+ * @param reg_count 寄存器数量
+ * @return rt_err_t 返回RT_EOK表示组装成功，返回RT_ERROR表示参数无效
+ */
+static rt_err_t modbus_pdu_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *msg)
+{
+    if (msg == RT_NULL)
+    {
+        return RT_EINVAL;
+    }
+
+    if (msg_info->exception != MODBUS_EXCEPTION_NONE)
+    {
+        msg[0] = msg_info->function_code | 0x80; // 异常响应功能码
+        msg[1] = msg_info->exception;            // 异常码
+        return RT_EOK;
+    }
+
+    // 写操作直接返回功能码、起始地址和寄存器数量
+    if (msg_info->operation == MODBUS_OPERATION_WRITE)
+    {
+        msg[0] = msg_info->function_code;
+        msg[1] = (msg_info->start_address >> 8) & 0xFF; // 起始地址 高位
+        msg[2] = msg_info->start_address & 0xFF;        // 起始地址 低位
+        msg[3] = (msg_info->data >> 8) & 0xFF;          // 寄存器数量 高位
+        msg[4] = msg_info->data & 0xFF;                 // 寄存器数量 低位
+        return RT_EOK;
+    }
+
+    modbus_reg_t reg_type = msg_info->reg_type;
+
+    msg[0] = msg_info->function_code;
+    msg[1] = modbus_reg_to_byte_count(msg_info);
+
+    if (reg_type == MODBUS_COIL_REG || reg_type == MODBUS_DISCRETE_REG)
+    {
+        modbus_bit_reg_read_cmd_message_build(msg_info, msg + 2);
+    }
+    else if (reg_type == MODBUS_HOLDING_REG || reg_type == MODBUS_INPUT_REG)
+    {
+        modbus_halfword_reg_read_cmd_message_build(msg_info, msg + 2);
+    }
+    return RT_EOK;
 }
 
 /**
@@ -283,63 +615,70 @@ rt_uint16_t modbus_tcp_message_interpretation(rt_uint8_t *data, rt_uint32_t leng
  *       如果超过了最大值，将不会进行读取操作，并打印错误信息。
  *      该函数不处理写入操作。
  */
-static rt_uint16_t modbus_bit_reg_read_cmd_message_build(modbus_reg_t type, rt_uint8_t *buf, rt_uint16_t start_address, rt_uint16_t reg_count)
+static rt_err_t modbus_bit_reg_read_cmd_message_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *buf)
 {
-    rt_uint16_t byte_count = (reg_count + 7) / 8;
-    rt_uint16_t reg_num = start_address + reg_count;
+    rt_uint16_t byte_count = (msg_info->reg_count + 7) / 8;
+    rt_uint16_t reg_num = msg_info->start_address + msg_info->reg_count;
 
-    if ((type == MODBUS_COIL_REG && reg_num > MODBUS_COIL_REG_NUM) ||
-        (type == MODBUS_DISCRETE_REG && reg_num > MODBUS_DISCRETE_REG_NUM))
+    if ((msg_info->reg_type == MODBUS_COIL_REG && reg_num > MODBUS_COIL_REG_NUM) ||
+        (msg_info->reg_type == MODBUS_DISCRETE_REG && reg_num > MODBUS_DISCRETE_REG_NUM))
     {
         rt_kprintf("error %s: out of range.\n", __FUNCTION__);
-        return 0;
+        return RT_ERROR;
     }
 
     for (rt_uint16_t i = 0; i < byte_count; i++)
     {
         buf[i] = 0;
-        for (rt_uint8_t j = 0; j < 8 && (j + 8 * i) < reg_count; j++)
+        for (rt_uint8_t j = 0; j < 8 && (j + 8 * i) < msg_info->reg_count; j++)
         {
-            rt_uint16_t addr = start_address + i * 8 + j;
+            rt_uint16_t addr = msg_info->start_address + i * 8 + j;
 
-            if (type == MODBUS_COIL_REG)
+            if (msg_info->reg_type == MODBUS_COIL_REG)
             {
                 if (modbus_coil_read(addr))
                     buf[i] |= (1 << j);
             }
-            else if (type == MODBUS_DISCRETE_REG)
+            else if (msg_info->reg_type == MODBUS_DISCRETE_REG)
             {
                 if (modbus_discrete_read(addr))
                     buf[i] |= (1 << j);
             }
         }
     }
-
-    return byte_count;
+    return RT_EOK;
 }
 
-static rt_uint16_t modbus_halfword_reg_read_cmd_message_build(modbus_reg_t type, rt_uint8_t *buf, rt_uint16_t start_address, rt_uint16_t reg_count)
+/**
+ * @brief 组装Modbus半字寄存器读取响应消息
+ *
+ * @param type 寄存器类型（MODBUS_HOLDING_REG 或 MODBUS_INPUT_REG）
+ * @param buf 存储响应消息的缓冲区
+ * @param start_address 起始地址
+ * @param reg_count 读取的寄存器数量
+ * @return rt_err_t
+ */
+static rt_err_t modbus_halfword_reg_read_cmd_message_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t *buf)
 {
-    rt_uint16_t byte_count = reg_count * 2;
-    rt_uint16_t reg_num = start_address + reg_count;
+    rt_uint16_t reg_num = msg_info->start_address + msg_info->reg_count;
 
-    if ((type == MODBUS_HOLDING_REG && reg_num > MODBUS_HOLDING_REG_NUM) ||
-        (type == MODBUS_INPUT_REG && reg_num > MODBUS_INPUT_REG_NUM))
+    if ((msg_info->reg_type == MODBUS_HOLDING_REG && reg_num > MODBUS_HOLDING_REG_NUM) ||
+        (msg_info->reg_type == MODBUS_INPUT_REG && reg_num > MODBUS_INPUT_REG_NUM))
     {
         rt_kprintf("error %s: out of range.\n", __FUNCTION__);
-        return 0;
+        return RT_ERROR;
     }
 
-    for (rt_uint16_t i = 0; i < reg_count; i++)
+    for (rt_uint16_t i = 0; i < msg_info->reg_count; i++)
     {
-        rt_uint16_t addr = start_address + i;
+        rt_uint16_t addr = msg_info->start_address + i;
         rt_uint16_t value = 0;
 
-        if (type == MODBUS_HOLDING_REG)
+        if (msg_info->reg_type == MODBUS_HOLDING_REG)
         {
             value = modbus_holding_read(addr);
         }
-        else if (type == MODBUS_INPUT_REG)
+        else if (msg_info->reg_type == MODBUS_INPUT_REG)
         {
             value = modbus_input_read(addr);
         }
@@ -347,167 +686,22 @@ static rt_uint16_t modbus_halfword_reg_read_cmd_message_build(modbus_reg_t type,
         buf[i * 2] = value >> 8;       // High byte
         buf[i * 2 + 1] = value & 0xFF; // Low byte
     }
-
-    return byte_count;
+    return RT_EOK;
 }
 
-static rt_uint8_t modbus_function_0x05_handle(rt_uint8_t *data, rt_uint32_t length)
+static modbus_tcp_message_t *modbus_tcp_reply_message_build(modbus_tcp_message_info_t *msg_info)
 {
-    if (length < 12)
+    if (msg_info->exception != MODBUS_EXCEPTION_NONE)
     {
-        rt_kprintf("Modbus TCP Function Code 0x05: Invalid Length\n");
-        return 0;
+        return modbus_exception_build(msg_info); // 异常码0x02：非法数据地址
     }
 
-    rt_uint16_t coil_addr = (data[8] << 8) | data[9];
-    rt_uint16_t coil_value = (data[10] << 8) | data[11];
-
-    if (coil_value == 0xFF00)
+    if (msg_info->operation == MODBUS_OPERATION_READ)
     {
-        modbus_bit_reg_write(MODBUS_COIL_REG, coil_addr, 1, (rt_uint8_t[]){1}); // 写1
+        return modbus_reply_read_message_build(msg_info);
     }
-    else if (coil_value == 0x0000)
+    else if (msg_info->operation == MODBUS_OPERATION_WRITE)
     {
-        modbus_bit_reg_write(MODBUS_COIL_REG, coil_addr, 1, (rt_uint8_t[]){0}); // 写0
+        return modbus_reply_write_message_build(msg_info);
     }
-    else
-    {
-        rt_kprintf("Invalid Coil Value: 0x%04X\n", coil_value);
-        return 0;
-    }
-
-    // 应答报文 = 请求报文原样回显
-    modbus_send_buf[7] = data[7];   // 功能码
-    modbus_send_buf[8] = data[8];   // Address Hi
-    modbus_send_buf[9] = data[9];   // Address Lo
-    modbus_send_buf[10] = data[10]; // Value Hi
-    modbus_send_buf[11] = data[11]; // Value Lo
-
-    // 长度 = 功能码(1) + 地址(2) + 值(2) + 单元ID(1) = 6
-    modbus_send_buf[4] = 0; // Length high byte
-    modbus_send_buf[5] = 6; // Length low byte
-    return 12;              // 总长度 = 6 + 6 = 12
 }
-
-static rt_uint8_t modbus_function_0x06_handle(rt_uint8_t *data, rt_uint32_t length)
-{
-    if (length < 12)
-    {
-        rt_kprintf("Modbus TCP Function Code 0x06: Invalid Length\n");
-        return 0;
-    }
-
-    rt_uint16_t reg_addr = (data[8] << 8) | data[9];
-    rt_uint16_t reg_value = (data[10] << 8) | data[11];
-
-    modbus_halfword_reg_write(MODBUS_HOLDING_REG, reg_addr, 1, &reg_value);
-
-    // 应答报文 = 请求报文原样回显
-    modbus_send_buf[7] = data[7];   // 功能码
-    modbus_send_buf[8] = data[8];   // Address Hi
-    modbus_send_buf[9] = data[9];   // Address Lo
-    modbus_send_buf[10] = data[10]; // Value Hi
-    modbus_send_buf[11] = data[11]; // Value Lo
-
-    // 长度 = 功能码(1) + 地址(2) + 值(2) + 单元ID(1) = 6
-    modbus_send_buf[4] = 0; // Length high byte
-    modbus_send_buf[5] = 6; // Length low byte
-    return 12;              // 总长度 = 6 + 6 = 12
-}
-
-static void mb_bit_read(int argc, char **argv)
-{
-    if (argc != 4)
-    {
-        rt_kprintf("Usage: modbus_bit_read <type| 0 = coil 1 = discrete> <start_address> <reg_count>\n");
-        return;
-    }
-
-    rt_uint8_t type = (rt_uint8_t)atoi(argv[1]);
-    rt_uint16_t start_address = atoi(argv[2]);
-    rt_uint16_t reg_count = atoi(argv[3]);
-
-    if (type > 1)
-    {
-        rt_kprintf("Error: Invalid type. Must be 0 (coil) or 1 (discrete).\n");
-        return;
-    }
-
-    if (start_address + reg_count > MODBUS_COIL_REG_NUM)
-    {
-        rt_kprintf("Error: Read exceeds register bounds.\n");
-        return;
-    }
-
-    // 打印表头
-    rt_kprintf("+--------+--------+--------+--------+--------+--------+--------+--------+\n");
-    rt_kprintf("| Addr   | Val0   | Val1   | Val2   | Val3   | Val4   | Val5   | Val6   |\n");
-    rt_kprintf("+--------+--------+--------+--------+--------+--------+--------+--------+\n");
-
-    for (rt_uint16_t i = 0; i < reg_count; i += 8)
-    {
-        rt_kprintf("| %05d |", start_address + i);
-
-        for (rt_uint16_t j = 0; j < 8; j++)
-        {
-            rt_uint16_t index = start_address + i + j;
-
-            if (index < start_address + reg_count)
-            {
-                int val = (type == 0) ? modbus_coil_read(index) : modbus_discrete_read(index);
-                rt_kprintf(" %-6d|", val);
-            }
-            else
-            {
-                rt_kprintf("        |"); // 空位补齐
-            }
-        }
-        rt_kprintf("\n");
-    }
-
-    rt_kprintf("+--------+--------+--------+--------+--------+--------+--------+--------+\n");
-}
-MSH_CMD_EXPORT(mb_bit_read, Read coil or discrete registers);
-
-static void mb_hw_read(int argc, char **argv)
-{
-    if (argc != 4)
-    {
-        rt_kprintf("Usage: modbus_halfword_read <type| 0 = holding 1 = input> <start_address> <reg_count>\n");
-        return;
-    }
-
-    rt_uint8_t type = (rt_uint8_t)atoi(argv[1]);
-    rt_uint16_t start_address = atoi(argv[2]);
-    rt_uint16_t reg_count = atoi(argv[3]);
-
-    // 打印表头
-    rt_kprintf("+--------+--------+--------+--------+--------+--------+--------+--------+\n");
-    rt_kprintf("| Addr   | Val0   | Val1   | Val2   | Val3   | Val4   | Val5   | Val6   |\n");
-    rt_kprintf("+--------+--------+--------+--------+--------+--------+--------+--------+\n");
-
-    // 每行 8 个值
-    for (rt_uint16_t i = 0; i < reg_count; i += 8)
-    {
-        rt_kprintf("| %05d |", start_address + i);
-
-        for (rt_uint16_t j = 0; j < 8; j++)
-        {
-            rt_uint16_t index = start_address + i + j;
-
-            if (index < start_address + reg_count)
-            {
-                int val = (type == 0) ? modbus_holding_read(index) : modbus_input_read(index);
-                rt_kprintf(" %-6d|", val);
-            }
-            else
-            {
-                rt_kprintf("        |"); // 空位补齐
-            }
-        }
-        rt_kprintf("\n");
-    }
-
-    rt_kprintf("+--------+--------+--------+--------+--------+--------+--------+--------+\n");
-}
-MSH_CMD_EXPORT(mb_hw_read, Read holding or input registers);
