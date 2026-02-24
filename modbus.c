@@ -55,6 +55,32 @@ static rt_err_t modbus_pdu_build(modbus_tcp_message_info_t *msg_info, rt_uint8_t
 static rt_err_t modbus_function_to_reg_type(modbus_tcp_message_info_t *msg_info);
 
 /**
+ * @brief modbustcp消息解析函数
+ * @param data 指向接收到的Modbus TCP消息的指针
+ * @param length 消息的长度
+ * @return modbus_tcp_message_t* 返回组装好的应答消息指针，解析失败返回RT_NULL
+ * @warning 调用者在使用完返回的指针后需调用modbus_tcp_message_free释放内存
+ * @see modbus_tcp_message_free
+ */
+modbus_tcp_message_t *modbus_tcp_message_interpretation(uint8_t *data, uint16_t length)
+{
+    if (data == RT_NULL)
+    {
+        return RT_NULL;
+    }
+    modbus_tcp_message_t modbus_msg;
+    modbus_msg.msg_data = data;
+    modbus_msg.msg_length = length;
+    modbus_tcp_message_info_t msg_info;
+    if (modbus_message_valid(&modbus_msg, &msg_info) != RT_EOK)
+    {
+        return RT_NULL;
+    }
+
+    return modbus_tcp_reply_message_build(&msg_info);
+}
+
+/**
  * @brief 该功能只负责读取线圈或离散输入的状态
  * @param type 寄存器类型（MODBUS_COIL_REG 或 MODBUS_DISCRETE_REG）
  * @param data 存储读取结果的数组
@@ -248,32 +274,6 @@ rt_err_t modbus_halfword_reg_write(modbus_reg_t type,
 }
 
 /**
- * @brief modbustcp消息解析函数
- * @param data 指向接收到的Modbus TCP消息的指针
- * @param length 消息的长度
- * @return modbus_tcp_message_t* 返回组装好的应答消息指针，解析失败返回RT_NULL
- * @warning 调用者在使用完返回的指针后需调用modbus_tcp_message_free释放内存
- * @see modbus_tcp_message_free
- */
-modbus_tcp_message_t *modbus_tcp_message_interpretation(uint8_t *data, uint16_t length)
-{
-    if (data == RT_NULL)
-    {
-        return RT_NULL;
-    }
-    modbus_tcp_message_t modbus_msg;
-    modbus_msg.msg_data = data;
-    modbus_msg.msg_length = length;
-    modbus_tcp_message_info_t msg_info;
-    if (modbus_message_valid(&modbus_msg, &msg_info) != RT_EOK)
-    {
-        return RT_NULL;
-    }
-
-    return modbus_tcp_reply_message_build(&msg_info);
-}
-
-/**
  * @brief 释放modbus_tcp_message_t消息内存
  * @param msg 消息结构体指针
  */
@@ -290,6 +290,13 @@ void modbus_tcp_message_free(modbus_tcp_message_t *msg)
     }
 }
 
+/**
+ * @brief 校验Modbus消息的有效性
+ *
+ * @param modbus_msg 指向modbus_tcp_message_t结构体的指针
+ * @param msg_info 指向modbus_tcp_message_info_t结构体的指针
+ * @return rt_err_t 无论消息正确与否均返回RT_EOK，只有在发生致命错误时才返回RT_ERROR，错误信息通过msg_info中的exception字段传递
+ */
 static rt_err_t modbus_message_valid(modbus_tcp_message_t *modbus_msg, modbus_tcp_message_info_t *msg_info)
 {
     // 只有致命错误才会返回RT_ERROR 其他错误均返回RT_EOK，错误信息通过msg_info中的exception字段传递
@@ -311,10 +318,7 @@ static rt_err_t modbus_message_valid(modbus_tcp_message_t *modbus_msg, modbus_tc
     msg_info->function_code = data[MODBUS_TCP_FUNCTION_CODE_INDEX];
     msg_info->start_address = (data[MODBUS_TCP_REG_START_ADDR_HIGH_INDEX] << 8) | data[MODBUS_TCP_REG_START_ADDR_LOW_INDEX];
 
-    if (modbus_function_to_reg_type(msg_info) != RT_EOK)
-    {
-        return RT_EOK;
-    }
+    modbus_function_to_reg_type(msg_info);
 
     if (msg_info->function_code >= 0x01 && msg_info->function_code <= 0x04)
     {
@@ -366,7 +370,7 @@ static rt_err_t modbus_message_length_valid(rt_uint8_t *data,
  * @param type 寄存器类型
  * @param start_address 寄存器起始地址
  * @param reg_count 寄存器数量
- * @return rt_err_t 返回RT_EOK表示无措，返回RT_ERROR表示出现错误
+ * @return rt_err_t 返回RT_EOK表示无错误，返回RT_ERROR表示出现错误
  */
 static rt_err_t modbus_check_request_reg_address_valid(modbus_tcp_message_info_t *msg_info)
 {
@@ -473,6 +477,12 @@ static modbus_tcp_message_t *modbus_exception_build(modbus_tcp_message_info_t *m
     return msg;
 }
 
+/**
+ * @brief 组装Modbus读取响应消息
+ *
+ * @param msg_info 指向modbus_tcp_message_info_t结构体的指针
+ * @return modbus_tcp_message_t* 返回指向组装好的Modbus TCP消息的指针，如果发生内存分配失败则返回RT_NULL
+ */
 static modbus_tcp_message_t *modbus_reply_read_message_build(modbus_tcp_message_info_t *msg_info)
 {
     if (msg_info == RT_NULL)
@@ -495,6 +505,12 @@ static modbus_tcp_message_t *modbus_reply_read_message_build(modbus_tcp_message_
     return msg;
 }
 
+/**
+ * @brief 组装Modbus写入响应消息并更新寄存器值
+ *
+ * @param msg_info 指向modbus_tcp_message_info_t结构体的指针
+ * @return modbus_tcp_message_t* 返回指向组装好的Modbus TCP消息的指针，如果发生内存分配失败则返回RT_NULL
+ */
 static modbus_tcp_message_t *modbus_reply_write_message_build(modbus_tcp_message_info_t *msg_info)
 {
     if (msg_info == RT_NULL)
@@ -689,6 +705,12 @@ static rt_err_t modbus_halfword_reg_read_cmd_message_build(modbus_tcp_message_in
     return RT_EOK;
 }
 
+/**
+ * @brief 组装Modbus TCP响应消息
+ *
+ * @param msg_info 指向modbus_tcp_message_info_t结构体的指针
+ * @return modbus_tcp_message_t* 返回指向组装好的Modbus TCP消息的指针，如果发生内存分配失败则返回RT_NULL
+ */
 static modbus_tcp_message_t *modbus_tcp_reply_message_build(modbus_tcp_message_info_t *msg_info)
 {
     if (msg_info->exception != MODBUS_EXCEPTION_NONE)
@@ -704,4 +726,5 @@ static modbus_tcp_message_t *modbus_tcp_reply_message_build(modbus_tcp_message_i
     {
         return modbus_reply_write_message_build(msg_info);
     }
+    return RT_NULL;
 }
